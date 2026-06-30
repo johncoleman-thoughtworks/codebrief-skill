@@ -1,0 +1,107 @@
+name: Code brief
+
+# Regenerates CODEBRIEF.md when source or build files change on the default
+# branch, and opens a pull request if the brief is out of date.
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - '**/*.java'
+      - '**/*.kt'
+      - '**/*.go'
+      - '**/*.cs'
+      - '**/*.py'
+      - '**/*.ts'
+      - '**/*.rb'
+      - '**/*.rs'
+      - 'build.gradle*'
+      - 'pom.xml'
+      - 'go.mod'
+      - 'package.json'
+
+jobs:
+  codebrief:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # to commit the regenerated brief
+      pull-requests: write  # to open the update PR
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build the analysis prompt
+        id: prompt
+        run: |
+          {
+            echo 'SKILL<<SKILL_EOF'
+            cat skills/codebrief/SKILL.md
+            echo 'SKILL_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate CODEBRIEF.md
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          # List production source files (excluding tests) so the model knows the layout.
+          FILE_LIST=$(git ls-files \
+            '*.java' '*.kt' '*.go' '*.cs' '*.py' '*.ts' '*.rb' '*.rs' \
+            'build.gradle*' 'pom.xml' 'go.mod' 'package.json' 'application.yml' 'appsettings.json' \
+            | grep -ivE '(^|/)(test|tests|spec|__tests__)/' || true)
+
+          SYSTEM_PROMPT="${{ steps.prompt.outputs.SKILL }}
+
+          You are running in CI without filesystem write access. Instead of using
+          the Write tool, output the COMPLETE CODEBRIEF.md content as your entire
+          response, starting with the '# <System Name> — Project Brief' title and
+          nothing before it."
+
+          USER_MSG="Generate CODEBRIEF.md for this repository. The production
+          source files are:
+
+          $FILE_LIST
+
+          Investigate the build, config, and source files as the skill directs."
+
+          RESPONSE=$(curl -s https://api.anthropic.com/v1/messages \
+            -H "x-api-key: $ANTHROPIC_API_KEY" \
+            -H "anthropic-version: 2023-06-01" \
+            -H "content-type: application/json" \
+            -d "$(jq -n \
+              --arg system "$SYSTEM_PROMPT" \
+              --arg user "$USER_MSG" \
+              '{
+                model: "claude-sonnet-4-6",
+                max_tokens: 8192,
+                system: $system,
+                messages: [{"role": "user", "content": $user}]
+              }')")
+
+          echo "$RESPONSE" | jq -r '.content[0].text' > CODEBRIEF.md
+          head -n 20 CODEBRIEF.md
+
+      - name: Open PR if the brief changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- CODEBRIEF.md; then
+            echo "CODEBRIEF.md is already up to date."
+            exit 0
+          fi
+
+          BRANCH="codebrief/update-$(git rev-parse --short HEAD)"
+          git config user.name  "codebrief-bot"
+          git config user.email "codebrief-bot@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add CODEBRIEF.md
+          git commit -m "docs: regenerate CODEBRIEF.md"
+          git push origin "$BRANCH"
+          gh pr create \
+            --title "docs: update CODEBRIEF.md" \
+            --body "Automated regeneration of the project brief by the codebrief workflow." \
+            --base "${{ github.ref_name }}" \
+            --head "$BRANCH"
